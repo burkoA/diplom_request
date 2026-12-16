@@ -47,7 +47,6 @@ def close(actual: float, expected: float, label: str, *, atol: float = 1e-8) -> 
 
 
 def linear_percentile(values: list[float], percentile: int) -> float:
-    """Independent implementation of NumPy's method='linear' percentile."""
     ordered = sorted(values)
     require(bool(ordered), "Cannot calculate a percentile from empty data")
     pos = (len(ordered) - 1) * percentile / 100
@@ -98,6 +97,19 @@ def check_png(relative_path: str) -> None:
 def main() -> None:
     raw_files = {p.name: p for p in RAW_DIR.glob("*.txt")}
     require(bool(raw_files), "No raw TXT logs in 01_Raw_Data")
+    checksum_path = RAW_DIR / "SHA256SUMS.sha256"
+    require(checksum_path.is_file(), "Missing SHA256SUMS.sha256 checksum manifest")
+    expected_hashes = {}
+    for line in checksum_path.read_text(encoding="utf-8").splitlines():
+        if line.strip():
+            digest, filename = line.split("  ", 1)
+            require(len(digest) == 64, f"Malformed checksum line for {filename}")
+            require(filename not in expected_hashes, f"Duplicate checksum entry {filename}")
+            expected_hashes[filename] = digest
+    require(set(expected_hashes) == set(raw_files), "Raw filenames differ from checksum manifest")
+    for name, raw_file in raw_files.items():
+        require(hashlib.sha256(raw_file.read_bytes()).hexdigest() == expected_hashes[name],
+                f"Raw file has changed relative to checksum manifest: {name}")
 
     runs = read_csv(RUN_CSV)
     packets = read_csv(PACKET_CSV)
@@ -235,14 +247,68 @@ def main() -> None:
             require(int(item["DUP"]) == int(source["duplicates"]), f"{name} {key}: duplicate count mismatch")
         total_table_rows += len(table)
 
-    for image_name in ("fig_warsaw.png", "fig_ivano.png", "fig_exceedance.png"):
+    run_level = read_csv("03_Summary_Tables/run_level_diagnostics.csv")
+    cluster = read_csv("03_Summary_Tables/run_level_bootstrap_summary.csv")
+    require(len(run_level) == len(runs), "Incorrect number of run-level diagnostic rows")
+    level_by_id = {row["run_id"]: row for row in run_level}
+    require(set(level_by_id) == set(run_by_id), "Run-level diagnostic IDs mismatch")
+    for rid, raw_run in run_by_id.items():
+        row = level_by_id[rid]
+        v = [value for _, value in values_by_run[rid]]
+        close(row["mean_rtt_ms"], statistics.fmean(v), f"run_level[{rid}].mean")
+        close(row["median_rtt_ms"], statistics.median(v), f"run_level[{rid}].median")
+        close(row["p95_rtt_ms"], linear_percentile(v,95), f"run_level[{rid}].p95")
+        close(row["p99_rtt_ms"], linear_percentile(v,99), f"run_level[{rid}].p99")
+        close(row["loss_percent"], 100 * as_int(raw_run,"lost") / as_int(raw_run,"sent"),
+              f"run_level[{rid}].loss_percent")
+    require(len(cluster) == len(groups), "Run-level bootstrap groups mismatch")
+    level_by_group = defaultdict(list)
+    for row in run_level:
+        level_by_group[(row["location"],row["network"],row["provider"])].append(row)
+    for row in cluster:
+        key = (row["location"],row["network"],row["provider"])
+        require(key in level_by_group, f"Unexpected bootstrap group {key}")
+        values = level_by_group[key]
+        require(int(row["runs"]) == len(values), f"Bootstrap run count mismatch {key}")
+        require(int(row["bootstrap_resamples"]) > 0, f"No bootstrap resamples for {key}")
+        for source,target in (("mean_rtt_ms","mean_of_run_means"),
+                              ("median_rtt_ms","mean_of_run_medians"),
+                              ("p95_rtt_ms","mean_of_run_p95s"),
+                              ("loss_percent","mean_run_loss_pct"),
+                              ("jitter_abs_adjacent_rtt_ms","mean_run_jitter_ms")):
+            avg = statistics.fmean(float(it[source]) for it in values)
+            close(row[target], avg, f"bootstrap[{key}].{target}")
+            lo,hi = float(row[target+"_ci_low"]),float(row[target+"_ci_high"])
+            require(math.isfinite(lo) and math.isfinite(hi) and lo <= hi,
+                    f"Invalid confidence interval: {key}/{target}")
+    diagnostic_groups = read_csv("03_Summary_Tables/run_level_diagnostic_summary.csv")
+    require(len(diagnostic_groups) == len(level_by_group), "Diagnostic summary group count mismatch")
+    checked = set()
+    for summary in diagnostic_groups:
+        key = (summary["location"], summary["network"], summary["provider"])
+        require(key in level_by_group and key not in checked, f"Unexpected or duplicate diagnostics group {key}")
+        checked.add(key)
+        rows = level_by_group[key]
+        require(int(summary["runs"]) == len(rows), f"Incorrect diagnostic run count {key}")
+        close(summary["mean_run_jitter_proxy_ms"], statistics.fmean(float(r["jitter_abs_adjacent_rtt_ms"]) for r in rows),f"jitter {key}")
+        close(summary["median_run_jitter_proxy_ms"], statistics.median(float(r["jitter_abs_adjacent_rtt_ms"]) for r in rows),f"median jitter {key}")
+        for field_source,field_summary,reduce_fn in [
+          ("loss_bursts","loss_bursts",sum),
+          ("longest_loss_burst","maximum_loss_burst_packets",max),
+          ("delay_bursts_100ms","delay_bursts_over_100ms",sum),
+          ("longest_delay_burst","maximum_delay_burst_packets",max)]:
+            require(int(summary[field_summary]) == reduce_fn(int(r[field_source]) for r in rows),
+                    f"Incorrect {field_summary} {key}")
+    for image_name in ("fig_warsaw.png", "fig_ivano.png", "fig_exceedance.png",
+                       "fig_ecdf_warsaw.png", "fig_ccdf_warsaw.png",
+                       "fig_ecdf_ivano.png", "fig_ccdf_ivano.png"):
         check_png(f"04_Figures/Figures/{image_name}")
 
     print("PASS: verification against raw files and recalculated data.")
     print(f"  Raw logs: {len(raw_files)}; runs: {len(runs)}; sent: {sum(as_int(r, 'sent') for r in runs):,}")
     print(f"  Unique replies: {len(packets):,}; non-replies: {sum(as_int(r, 'lost') for r in runs)}")
     print(f"  Duplicate events: {event_types['duplicate']}; timeout messages: {event_types['timeout_message']}")
-    print(f"  Statistical groups: {len(groups)}; rows in Tables 6 + 7: {total_table_rows}; figures: 3")
+    print(f"  Statistical groups: {len(groups)}; rows in Tables 6 + 7: {total_table_rows}; figures: 7")
     print("  Note: charts were checked for valid PNG output")
 
 
